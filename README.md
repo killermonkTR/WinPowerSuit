@@ -1,4 +1,6 @@
 <img width="1491" height="762" alt="image" src="https://github.com/user-attachments/assets/c5aaa211-613e-4ffe-bbd1-a5f43559b5f1" />
+<img width="1181" height="675" alt="image" src="https://github.com/user-attachments/assets/03ff6554-e54b-4c4a-a04b-b75aec1969a4" />
+
 
 
 # Laptop Power Suite
