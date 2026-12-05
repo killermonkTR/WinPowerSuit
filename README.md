@@ -1,3 +1,6 @@
+<img width="1491" height="762" alt="image" src="https://github.com/user-attachments/assets/c5aaa211-613e-4ffe-bbd1-a5f43559b5f1" />
+
+
 # Laptop Power Suite
 
 A lightweight PowerShell CLI and live power dashboard for Windows laptops. Built to diagnose idle battery drain, keep discrete GPUs asleep in `D3cold`, and apply reversible DC power optimizations without bloat or constant WMI overhead.
