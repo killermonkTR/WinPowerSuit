@@ -1,28 +1,36 @@
 <#
 .SYNOPSIS
-    Universal Power Efficiency, dGPU D3cold Watchdog & Live Stats Suite for Windows Laptops.
+    Universal Power Efficiency, dGPU D3cold Watchdog, Live Stats & Power Cycle Suite for Windows Laptops.
 .USAGE
-    .\Laptop-PowerSuite.ps1                                  # Interactive single-key menu
-    .\Laptop-PowerSuite.ps1 -Mode Stats                      # Live 3s/12s/30s dashboard + ASCII graph
-    .\Laptop-PowerSuite.ps1 -Mode Optimize [-Brightness 35]  # Direct CLI mode (all flags work)
+    .\Laptop-PowerSuite.ps1                                                    # Interactive single-key menu
+    .\Laptop-PowerSuite.ps1 -Mode Stats [-Once]                                # Live dashboard + ASCII graph
+    .\Laptop-PowerSuite.ps1 -Mode Optimize [-Brightness 35]                    # Direct CLI mode
+    .\Laptop-PowerSuite.ps1 -Mode PowerCycle -CycleAction Before -CycleType Sleep -AutoTrigger
 #>
 param(
-    [ValidateSet("Menu", "Stats", "Optimize", "Watch", "GpuStatus", "GpuReset", "StopGpuApps", "AudioKill", "TimerCheck", "AutoUnplug", "Help")]
+    [ValidateSet("Menu", "Stats", "Optimize", "Watch", "GpuStatus", "GpuReset", "StopGpuApps", "AudioKill", "TimerCheck", "PowerCycle", "AutoUnplug", "Help")]
     [string]$Mode = "Menu",
     [switch]$ForceGpuReset,
+    [switch]$Once,
     [ValidateRange(0, 5000)][int]$CapCpuMHz = 0,
     [ValidateRange(-1, 100)][int]$Brightness = -1,
     [ValidateRange(1, 30)][int]$Seconds = 2,
-    [ValidateRange(5, 30)][int]$Top = 8
+    [ValidateRange(5, 30)][int]$Top = 8,
+    [ValidateSet("", "Before", "After", "Compare", "Reset")][string]$CycleAction = "",
+    [ValidateSet("Reboot", "Sleep", "Hibernate", "Idle", "Wake")][string]$CycleType = "Reboot",
+    [ValidateRange(1, 60)][int]$SampleSec = 5,
+    [switch]$AutoTrigger
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-$script:IsAdmin    = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$script:Cores      = [int]$env:NUMBER_OF_PROCESSORS
-$script:ScriptDir  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-$script:ScriptPath = $MyInvocation.MyCommand.Path
-$script:ConfigPath = Join-Path $script:ScriptDir "power_suite_config.json"
-$script:ModelName  = ((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).Model)
+$script:IsAdmin     = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$script:Cores       = [int]$env:NUMBER_OF_PROCESSORS
+$script:ScriptDir   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$script:ScriptPath  = $MyInvocation.MyCommand.Path
+$script:ConfigPath  = Join-Path $script:ScriptDir "power_suite_config.json"
+$script:PendingFile = Join-Path $script:ScriptDir "power_cycle_pending.json"
+$script:LogFile     = Join-Path $script:ScriptDir "power_cycle_log.json"
+$script:ModelName   = ((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).Model)
 if (-not $script:ModelName) { $script:ModelName = "Windows Laptop" }
 
 # ==============================================================================
@@ -49,6 +57,7 @@ function Assert-Admin([string]$Act = $Mode) {
 }
 
 function Get-PwrInt($Id) {
+    if (-not $Id) { return -1 }
     $p = Get-PnpDeviceProperty -InstanceId $Id -KeyName 'DEVPKEY_Device_PowerData' -ErrorAction SilentlyContinue
     if (-not $p -or -not $p.Data -or $p.Data.Length -lt 8) { return -1 }
     return [BitConverter]::ToInt32($p.Data, 4)
@@ -66,10 +75,10 @@ function Get-ShortGpuName([string]$FullName) {
 }
 
 function Get-DgpuTopo {
-    $displays = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^PCI\\VEN_' })
+    $displays = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^PCI\\VEN_' })
     if ($displays.Count -eq 0) { return $null }
 
-    # 1. NVIDIA discrete GPU (always dGPU on laptops)
+    # 1. NVIDIA discrete GPU
     $g = $displays | Where-Object { $_.InstanceId -match '^PCI\\VEN_10DE' } | Select-Object -First 1
     $vendor = "NVIDIA"
 
@@ -79,7 +88,7 @@ function Get-DgpuTopo {
         $vendor = "Intel"
     }
 
-    # 3. AMD discrete GPU (only when 2+ GPUs exist, or name clearly indicates discrete RX/Radeon Pro)
+    # 3. AMD discrete GPU
     if (-not $g -and $displays.Count -gt 1) {
         $g = $displays | Where-Object {
             $_.InstanceId -match '^PCI\\VEN_1002' -and
@@ -136,10 +145,9 @@ function Draw-Bar([string]$Label, [double]$Val, [double]$Max, [string]$Unit, [st
 # ==============================================================================
 function Invoke-Stats {
     $ErrorActionPreference = 'SilentlyContinue'
-    Clear-Host
+    if (-not $Once) { Clear-Host }
     Write-Host "Loading initial hardware telemetry (GPU, Battery Health, Sleep Policy, SRUM)..." -ForegroundColor Cyan
 
-    # --- TIER 3: HEAVY / STATIC DATA (Loaded once, or on [R]) ---
     $loadHeavy = {
         $st = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData | Select-Object -First 1
         $fl = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1
@@ -158,7 +166,6 @@ function Invoke-Stats {
         $gfx = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration\*' -ErrorAction SilentlyContinue | Where-Object { $_.VSyncFreq.Numerator } | Select-Object -First 1
         if ($gfx -and $gfx.VSyncFreq.Denominator -gt 0) { $hz = [int][math]::Round($gfx.VSyncFreq.Numerator / $gfx.VSyncFreq.Denominator) }
 
-        # Cache detected dGPU InstanceIds ONCE so we never run Get-PnpDevice inside the loop
         $dg = Get-DgpuTopo
         $gpuId    = if ($dg) { $dg.Gpu.InstanceId } else { $null }
         $parentId = if ($dg) { $dg.ParentId } else { $null }
@@ -192,14 +199,15 @@ function Invoke-Stats {
         try { $prevCpu[$p.Id] = $p.TotalProcessorTime.TotalSeconds } catch {}
     }
     $prevTime = [Diagnostics.Stopwatch]::StartNew()
-    $medTick  = 4   # force 12s tier on frame 1
-    $slowTick = 10  # force 30s tier on frame 1
+    $medTick  = 4
+    $slowTick = 10
 
-    while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
-    Clear-Host
+    if (-not $Once) {
+        while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
+        Clear-Host
+    }
 
     while ($true) {
-        # --- TIER 1: 3s FAST TICK (ZERO WMI — pure .NET process delta) ---
         $elapsed = [math]::Max(0.5, $prevTime.Elapsed.TotalSeconds)
         $prevTime.Restart()
 
@@ -222,7 +230,6 @@ function Invoke-Stats {
         }
         $prevCpu = $currCpu
 
-        # --- TIER 2: 12s MEDIUM TICK (EC Battery + Cached dGPU D3cold) ---
         if ($medTick -ge 4) {
             $medTick = 0
             $med.Bat = Get-Bat
@@ -237,7 +244,6 @@ function Invoke-Stats {
         }
         $medTick++
 
-        # --- TIER 3: 30s SLOW TICK (Bus, Radios, Locks, GPU Counters) ---
         if ($slowTick -ge 10) {
             $slowTick = 0
             $briObj = Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorBrightness | Select-Object -First 1
@@ -264,7 +270,6 @@ function Invoke-Stats {
         foreach ($e in $slow.Blockers.ProcessLocks) { if ($appMap.ContainsKey($e)) { $appMap[$e].Lock = $true } }
         foreach ($gn in $slow.GpuMap.Keys)          { if ($appMap.ContainsKey($gn)) { $appMap[$gn].GPU = $slow.GpuMap[$gn] } }
 
-        # Compute Power & Battery Numbers
         $bat    = $med.Bat
         $onDC   = ($bat -and -not $bat.PowerOnline -and $bat.DischargeRate -gt 0)
         $tot_mW = if ($onDC) { [int]$bat.DischargeRate } else { 0 }
@@ -276,8 +281,7 @@ function Invoke-Stats {
         $hrs    = if ($totW -gt 0) { [math]::Round($remWh / $totW, 1) } else { 0 }
         $disp_mW = [int][math]::Round(800 + $(if ($heavy.Hz -gt 60) { 500 } else { 0 }) + ([math]::Pow(($slow.Bri / 100.0), 1.4) * 2800))
 
-        # --- FLICKER-FREE RENDER ---
-        try { [Console]::SetCursorPosition(0, 0) } catch { Clear-Host }
+        if (-not $Once) { try { [Console]::SetCursorPosition(0, 0) } catch { Clear-Host } }
         $pad = " " * 14
         Write-Host ("================ LIVE POWER DASHBOARD [{0}] ================" -f (Get-Date -Format "HH:mm:ss")) -ForegroundColor Cyan
 
@@ -325,8 +329,10 @@ function Invoke-Stats {
         Write-Host ""
         Draw-Bar "Battery Charge" ([math]::Round($remWh, 1))       $heavy.FulWh "Wh" $(if($remPct -ge 40){"Green"}elseif($remPct -ge 20){"Yellow"}else{"Red"})
         Draw-Bar "Battery Health" ([math]::Round($heavy.FulWh, 1)) $heavy.DesWh "Wh" $(if($heavy.Hlth -ge 80){"Green"}elseif($heavy.Hlth -ge 65){"Yellow"}else{"Red"})
-        Write-Host "`n[Live: 3s CPU | 12s EC/GPU | 30s Bus]  [R] Refresh Now  |  [Q] Menu     " -ForegroundColor DarkCyan
 
+        if ($Once) { return }
+
+        Write-Host "`n[Live: 3s CPU | 12s EC/GPU | 30s Bus]  [R] Refresh Now  |  [Q] Menu     " -ForegroundColor DarkCyan
         for ($w = 0; $w -lt 20; $w++) {
             if ([Console]::KeyAvailable) {
                 $ch = [Console]::ReadKey($true).KeyChar.ToString().ToUpper()
@@ -347,17 +353,17 @@ function Invoke-Optimize {
     Write-Host "`n=== MAX BATTERY ENGINE ($($script:ModelName)) ===" -ForegroundColor Cyan
 
     $dcTweaks = @(
-        @("SUB_PROCESSOR", "be337238-0d82-4146-a960-4f3749d470c7", 0),            # Boost OFF
-        @("SUB_PROCESSOR", "893dee8e-2bef-41e0-89c6-b55d0929964c", 5),            # Min CPU 5%
-        @("SUB_PROCESSOR", "bc5038f7-23e0-4960-96da-33abaf5935ec", 100),          # Max CPU 100% (base)
-        @("SUB_PROCESSOR", "75b0ae3f-bce0-45a7-8c89-c9611c25e100", $script:Cfg.CapCpuMHz), # Optional MHz cap
-        @("SUB_PCIEXPRESS", "ASPM", 2),                                           # PCIe ASPM Max
-        @("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a", 3), # Wi-Fi Max
-        @("2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 1), # USB Suspend ON
-        @("SUB_DISK", "0b2d69d7-a2a1-449c-9680-f91c70521c60", 2),                 # NVMe HIPM+DIPM
-        @("SUB_DISK", "d639518a-e56d-4345-8af2-b9f32fb26109", 100),               # NVMe 100ms idle
-        @("SUB_ENERGYSAVER", "ESBATTTHRESHOLD", 100),                             # Energy Saver Always
-        @("SUB_VIDEO", "2e601130-5351-4d9d-8e04-252966bad054", 1)                 # Video Playback Battery
+        @("SUB_PROCESSOR", "be337238-0d82-4146-a960-4f3749d470c7", 0),
+        @("SUB_PROCESSOR", "893dee8e-2bef-41e0-89c6-b55d0929964c", 5),
+        @("SUB_PROCESSOR", "bc5038f7-23e0-4960-96da-33abaf5935ec", 100),
+        @("SUB_PROCESSOR", "75b0ae3f-bce0-45a7-8c89-c9611c25e100", $script:Cfg.CapCpuMHz),
+        @("SUB_PCIEXPRESS", "ASPM", 2),
+        @("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a", 3),
+        @("2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 1),
+        @("SUB_DISK", "0b2d69d7-a2a1-449c-9680-f91c70521c60", 2),
+        @("SUB_DISK", "d639518a-e56d-4345-8af2-b9f32fb26109", 100),
+        @("SUB_ENERGYSAVER", "ESBATTTHRESHOLD", 100),
+        @("SUB_VIDEO", "2e601130-5351-4d9d-8e04-252966bad054", 1)
     )
     foreach ($x in $dcTweaks) { $null = & powercfg /setdcvalueindex scheme_current $x[0] $x[1] $x[2] 2>$null }
     $null = & powercfg /setactive scheme_current 2>$null
@@ -384,7 +390,6 @@ function Invoke-Optimize {
         Write-Host ("[GPU] Root Port: {0} | {1}: {2}" -f (Get-PwrLabel $dg.RootS), $dg.ShortName, (Get-PwrLabel $dg.GpuS)) -ForegroundColor $c
     } else { Write-Host "[GPU] No active discrete GPU found on PCI bus (iGPU Only / Hardware Eco OFF)" -ForegroundColor Green }
 
-    # Prune common Windows background pollers (and optional OEM bloat if present)
     $killed = @()
     foreach ($p in @("PhoneExperienceHost", "CrossDeviceService", "SearchIndexer")) {
         $ps = Get-Process -Name $p -ErrorAction SilentlyContinue; if ($ps) { $ps | Stop-Process -Force; $killed += $p }
@@ -407,11 +412,183 @@ function Invoke-Optimize {
 }
 
 # ==============================================================================
+# MODE: POWER CYCLE BENCHMARK (BEFORE / AFTER / COMPARE)
+# ==============================================================================
+function Get-SafeAverage([object[]]$Items, [string]$Property, [int]$Decimals = 3) {
+    $vals = @($Items | ForEach-Object { $_.$Property } | Where-Object { $null -ne $_ })
+    if ($vals.Count -eq 0) { return $null }
+    return [math]::Round(($vals | Measure-Object -Average).Average, $Decimals)
+}
+
+function Get-BatterySnapshot([string]$Label = "Reboot", [int]$Samples = 5) {
+    $dischargeSamples = @(); $lastStatus = $null
+    for ($i = 0; $i -lt $Samples; $i++) {
+        $status = Get-CimInstance -Namespace "root\wmi" -ClassName "BatteryStatus" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $status) { throw "Failed to read root\wmi\BatteryStatus. Run PowerShell as Administrator." }
+        $lastStatus = $status
+        if ([double]$status.DischargeRate -gt 0) { $dischargeSamples += ([double]$status.DischargeRate / 1000.0) }
+        if ($i -lt ($Samples - 1)) { Start-Sleep -Seconds 1 }
+    }
+    $fullCap  = Get-CimInstance -Namespace "root\wmi" -ClassName "BatteryFullChargedCapacity" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $remMwh   = [double]$lastStatus.RemainingCapacity
+    $fullMwh  = if ($fullCap -and [double]$fullCap.FullChargedCapacity -gt 0) { [double]$fullCap.FullChargedCapacity } else { 0.0 }
+    $voltageV = [math]::Round([double]$lastStatus.Voltage / 1000.0, 3)
+    $avgDisW  = if ($dischargeSamples.Count -gt 0) { [math]::Round(($dischargeSamples | Measure-Object -Average).Average, 3) } else { [math]::Round([double]$lastStatus.DischargeRate / 1000.0, 3) }
+
+    [pscustomobject]@{
+        TestType = $Label; TimestampUtc = (Get-Date).ToUniversalTime().ToString("o"); TimestampLocal = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        RemainingMwh = [math]::Round($remMwh, 1); RemainingWh = [math]::Round($remMwh / 1000.0, 4); FullChargeMwh = [math]::Round($fullMwh, 1)
+        Percent = if ($fullMwh -gt 0) { [math]::Round(($remMwh / $fullMwh) * 100.0, 2) } else { $null }
+        VoltageV = $voltageV; AvgDischargeW = $avgDisW; SamplesTaken = $Samples
+        PowerOnline = [bool]$lastStatus.PowerOnline; Discharging = [bool]$lastStatus.Discharging
+    }
+}
+
+function Get-PowerCycleHistory {
+    if (-not (Test-Path $script:LogFile)) { return @() }
+    $raw = Get-Content -Path $script:LogFile -Raw -ErrorAction SilentlyContinue
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+    return @($raw | ConvertFrom-Json)
+}
+
+function Invoke-PowerCycleBefore([string]$Type = "Reboot", [int]$Samples = 5, [switch]$TriggerNow) {
+    Write-Host "`nSampling battery for $Samples seconds ($Type)..." -ForegroundColor Cyan
+    $snap = Get-BatterySnapshot -Label $Type -Samples $Samples
+    $snap | ConvertTo-Json -Depth 4 | Set-Content -Path $script:PendingFile -Encoding UTF8
+    if ($snap.PowerOnline) { Write-Warning "AC power is connected. Unplug before running a battery power-cycle test." }
+    Write-Host "Saved BEFORE snapshot -> $script:PendingFile" -ForegroundColor Green
+    $snap | ConvertTo-Json -Depth 4
+
+    if ($TriggerNow -and ($Type -in @("Reboot", "Sleep", "Hibernate"))) {
+        switch ($Type) {
+            "Reboot"    { Write-Host "Triggering Reboot now..." -ForegroundColor Magenta; Restart-Computer -Force }
+            "Sleep"     { Write-Host "Entering Sleep now..." -ForegroundColor Magenta; Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false) }
+            "Hibernate" { Write-Host "Entering Hibernate now..." -ForegroundColor Magenta; & shutdown.exe /h }
+        }
+    }
+}
+
+function Invoke-PowerCycleAfter {
+    if (-not (Test-Path $script:PendingFile)) { Write-Warning "No pending BEFORE snapshot found. Capture BEFORE first."; return }
+    $before = Get-Content -Path $script:PendingFile -Raw | ConvertFrom-Json
+    $after  = Get-BatterySnapshot -Label $before.TestType -Samples 1
+
+    $elapsedSec = [math]::Max(1.0, ([datetimeoffset]::Parse($after.TimestampUtc) - [datetimeoffset]::Parse($before.TimestampUtc)).TotalSeconds)
+    $elapsedHr  = $elapsedSec / 3600.0
+    $usedMwh    = [math]::Round([double]$before.RemainingMwh - [double]$after.RemainingMwh, 1)
+    $usedWh     = [math]::Round($usedMwh / 1000.0, 4)
+    $avgPowerW  = [math]::Round($usedWh / $elapsedHr, 3)
+
+    $idleW     = if ([double]$before.AvgDischargeW -gt 0) { [double]$before.AvgDischargeW } else { $null }
+    $idleEqWh  = if ($null -ne $idleW) { [math]::Round($idleW * $elapsedHr, 4) } else { $null }
+    $netVsIdle = if ($null -ne $idleEqWh) { [math]::Round($usedWh - $idleEqWh, 4) } else { $null }
+    $eqIdleMin = if ($null -ne $idleW) { [math]::Round(($usedWh / $idleW) * 60.0, 2) } else { $null }
+    $fullDrift = [math]::Round([double]$after.FullChargeMwh - [double]$before.FullChargeMwh, 1)
+    $voltDelta = [math]::Round([double]$after.VoltageV - [double]$before.VoltageV, 3)
+
+    $entry = [pscustomobject]@{
+        TestType = $before.TestType; StartLocal = $before.TimestampLocal; EndLocal = $after.TimestampLocal
+        ElapsedSec = [math]::Round($elapsedSec, 1); StartWh = $before.RemainingWh; EndWh = $after.RemainingWh
+        EnergyUsedMwh = $usedMwh; EnergyUsedWh = $usedWh; AveragePowerW = $avgPowerW
+        BaselineIdleW = $idleW; IdleSameTimeWh = $idleEqWh; ExtraVsIdleWh = $netVsIdle; EquivalentIdleMin = $eqIdleMin
+        FullCapDriftMwh = $fullDrift; VoltageDeltaV = $voltDelta
+        AcDetected = ([bool]$before.PowerOnline -or [bool]$after.PowerOnline)
+    }
+
+    $history = @(Get-PowerCycleHistory); $history += $entry
+    ConvertTo-Json -InputObject @($history) -Depth 4 | Set-Content -Path $script:LogFile -Encoding UTF8
+    Remove-Item -Path $script:PendingFile -Force
+
+    if ($entry.AcDetected) { Write-Warning "AC power was detected during this run; excluded from pure-battery averages." }
+    if ([math]::Abs($fullDrift) -ge 500) { Write-Warning "FullChargeCapacity shifted by $fullDrift mWh (BMS recalibration)." }
+
+    Write-Host "`n--- Result ($($entry.TestType)) ---" -ForegroundColor Cyan
+    Write-Host ("Elapsed:         {0}s" -f $entry.ElapsedSec)
+    Write-Host ("Energy Used:     {0} Wh ({1} mWh)" -f $entry.EnergyUsedWh, $entry.EnergyUsedMwh)
+    Write-Host ("Average Power:   {0} W  (Baseline Idle: {1} W)" -f $entry.AveragePowerW, $(if ($null -ne $entry.BaselineIdleW) { $entry.BaselineIdleW } else { "N/A" }))
+    Write-Host ("Extra vs Idle:   {0} Wh (Eq. to {1} min of idle)" -f $(if ($null -ne $entry.ExtraVsIdleWh) { $entry.ExtraVsIdleWh } else { "N/A" }), $(if ($null -ne $entry.EquivalentIdleMin) { $entry.EquivalentIdleMin } else { "N/A" }))
+    Write-Host ("Voltage / BMS:   {0} V delta | {1} mWh FullCap drift`n" -f $entry.VoltageDeltaV, $entry.FullCapDriftMwh)
+}
+
+function Show-PowerCycleComparison {
+    $history = @(Get-PowerCycleHistory)
+    if ($history.Count -eq 0) { Write-Host "`nNo completed runs yet in '$script:LogFile'." -ForegroundColor Yellow; return }
+
+    $cleanHistory = @($history | Where-Object { -not $_.AcDetected })
+    $acSkipped    = $history.Count - $cleanHistory.Count
+    if ($acSkipped -gt 0) { Write-Warning "Excluded $acSkipped AC-contaminated run(s) from averages." }
+    if ($cleanHistory.Count -eq 0) { Write-Host "No pure-battery runs available to compare yet." -ForegroundColor Yellow; return }
+
+    $summary = $cleanHistory | Group-Object TestType | ForEach-Object {
+        $g = $_.Group
+        [pscustomobject]@{
+            TestType      = $_.Name; Runs = $g.Count
+            AvgSec        = Get-SafeAverage -Items $g -Property ElapsedSec        -Decimals 1
+            AvgEnergyWh   = Get-SafeAverage -Items $g -Property EnergyUsedWh      -Decimals 4
+            AvgPowerW     = Get-SafeAverage -Items $g -Property AveragePowerW     -Decimals 3
+            BaselineIdleW = Get-SafeAverage -Items $g -Property BaselineIdleW     -Decimals 3
+            AvgEqIdleMin  = Get-SafeAverage -Items $g -Property EquivalentIdleMin -Decimals 2
+        }
+    }
+    Write-Host ""; $summary | Format-Table -AutoSize
+
+    $sleepRow = $summary | Where-Object { $_.TestType -eq "Sleep" }     | Select-Object -First 1
+    $hibRow   = $summary | Where-Object { $_.TestType -eq "Hibernate" } | Select-Object -First 1
+    if ($sleepRow -and $hibRow -and $sleepRow.AvgPowerW -gt 0 -and $hibRow.AvgEnergyWh -gt 0) {
+        $breakEvenMin = [math]::Round(($hibRow.AvgEnergyWh / $sleepRow.AvgPowerW) * 60.0, 1)
+        Write-Host "Sleep vs. Hibernate break-even: ~$breakEvenMin minutes" -ForegroundColor Cyan
+    }
+}
+
+function Invoke-PowerCycle {
+    if (-not [string]::IsNullOrWhiteSpace($CycleAction)) {
+        switch ($CycleAction) {
+            "Before"  { Invoke-PowerCycleBefore -Type $CycleType -Samples $SampleSec -TriggerNow:$AutoTrigger }
+            "After"   { Invoke-PowerCycleAfter }
+            "Compare" { Show-PowerCycleComparison }
+            "Reset"   { Remove-Item -Path $script:PendingFile, $script:LogFile -ErrorAction SilentlyContinue; Write-Host "Cleared pending snapshot and log." -ForegroundColor Green }
+        }
+        return
+    }
+
+    while ($true) {
+        Write-Host "`n=== POWER CYCLE BENCHMARK ===" -ForegroundColor Cyan
+        if (Test-Path $script:PendingFile) {
+            try { $p = Get-Content $script:PendingFile -Raw | ConvertFrom-Json; Write-Host ("Pending: [{0}] at {1} ({2} Wh @ {3} W)" -f $p.TestType, $p.TimestampLocal, $p.RemainingWh, $p.AvgDischargeW) -ForegroundColor Yellow }
+            catch { Write-Host "Pending: [Active snapshot]" -ForegroundColor Yellow }
+        } else { Write-Host "Pending: None" -ForegroundColor DarkGray }
+
+        Write-Host "`n  [1] Capture BEFORE (Reboot / Sleep / Hibernate / Idle / Wake)"
+        Write-Host "  [2] Capture AFTER & Calculate Energy Used"
+        Write-Host "  [3] Compare Logged Cycles (Table + Break-Even)"
+        Write-Host "  [4] Reset Pending & Log"
+        Write-Host "  [B] Back to Main Menu`n" -ForegroundColor DarkGray
+
+        switch ((Read-Host "Select").Trim().ToUpper()) {
+            "1" {
+                Write-Host "Type: [R] Reboot (default) | [S] Sleep | [H] Hibernate | [I] Idle | [W] Wake" -ForegroundColor DarkGray
+                $sel = switch ((Read-Host "Type").Trim().ToUpper()) { "S"{"Sleep"} "H"{"Hibernate"} "I"{"Idle"} "W"{"Wake"} default{"Reboot"} }
+                $trig = $false
+                if ($sel -in @("Reboot", "Sleep", "Hibernate")) {
+                    $ans = (Read-Host "Auto-trigger $sel after sampling? [Y/n]").Trim().ToUpper()
+                    $trig = ($ans -eq "" -or $ans -eq "Y")
+                }
+                Invoke-PowerCycleBefore -Type $sel -Samples $SampleSec -TriggerNow:$trig
+            }
+            "2" { Invoke-PowerCycleAfter }
+            "3" { Show-PowerCycleComparison }
+            "4" { Remove-Item -Path $script:PendingFile, $script:LogFile -ErrorAction SilentlyContinue; Write-Host "Cleared." -ForegroundColor Green }
+            "B" { return }
+        }
+    }
+}
+
+# ==============================================================================
 # ACTION MODES: WATCH / GPU / AUDIO / TIMER / AUTOUNPLUG / SETTINGS
 # ==============================================================================
 function Invoke-Watch {
     $last = -1; $ticks = 20
-    Write-Host "`nWatching EC battery register (press [C] or ANY KEY to return to menu)..." -ForegroundColor Cyan
+    Write-Host "`nWatching EC battery register (press ANY KEY to return to menu)..." -ForegroundColor Cyan
     while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
     while ($true) {
         if ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true); return }
@@ -450,15 +627,14 @@ function Invoke-GpuReset {
 function Invoke-StopGpuApps {
     Write-Host "`n=== STOP DISCRETE GPU APPS ===" -ForegroundColor Cyan
     $dg = Get-DgpuTopo; if (-not $dg -or $dg.GpuS -eq 4) { Write-Host "[OK] Discrete GPU is already asleep or not present." -ForegroundColor Green; return }
-    $pids = @()
+    $gpuPids = @()
     if ($dg.Vendor -eq "NVIDIA" -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
-        foreach ($l in (& nvidia-smi 2>$null)) { if ($l -match '^\|\s+\d+\s+N/A\s+N/A\s+(\d+)\s+[CG\+]+') { $pids += [int]$matches[1] } }
+        foreach ($l in (& nvidia-smi 2>$null)) { if ($l -match '^\|\s+\d+\s+N/A\s+N/A\s+(\d+)\s+[CG\+]+') { $gpuPids += [int]$matches[1] } }
     } else {
-        # Generic fallback via Windows GPU Engine counters for AMD/Intel Arc
         $gs = (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples
-        foreach ($s in $gs) { if ($s.CookedValue -gt 0.5 -and $s.InstanceName -match 'pid_(\d+)') { $pids += [int]$matches[1] } }
+        foreach ($s in $gs) { if ($s.CookedValue -gt 0.5 -and $s.InstanceName -match 'pid_(\d+)') { $gpuPids += [int]$matches[1] } }
     }
-    $targets = $pids | Select-Object -Unique | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.ProcessName -notin @("dwm","csrss","explorer","System") }
+    $targets = $gpuPids | Select-Object -Unique | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.ProcessName -notin @("dwm","csrss","explorer","System") }
     if (-not $targets) { Write-Host "[i] No killable user apps found on $($dg.ShortName). Try [4] GPU Reset." -ForegroundColor Yellow; return }
     $targets | ForEach-Object { Write-Host ("  - PID {0,-6} : {1}" -f $_.Id, $_.ProcessName) }
     Write-Host "`nPress [Y] to kill, or any other key to cancel..." -ForegroundColor Cyan
@@ -521,8 +697,9 @@ function Invoke-Settings {
 
 function Show-Help {
     Write-Host "`n=== LAPTOP POWER SUITE CLI HELP ===" -ForegroundColor Cyan
-    Write-Host "Modes : Menu, Stats, Optimize, Watch, GpuStatus, GpuReset, StopGpuApps, AudioKill, TimerCheck, AutoUnplug"
-    Write-Host "Flags : -ForceGpuReset | -CapCpuMHz <0-5000> | -Brightness <0-100> | -Seconds <1-30> | -Top <5-30>`n" -ForegroundColor Yellow
+    Write-Host "Modes : Menu, Stats, Optimize, Watch, GpuStatus, GpuReset, StopGpuApps, AudioKill, TimerCheck, PowerCycle, AutoUnplug, Help"
+    Write-Host "Flags : -ForceGpuReset | -Once | -CapCpuMHz <0-5000> | -Brightness <0-100> | -Seconds <1-30> | -Top <5-30>" -ForegroundColor Yellow
+    Write-Host "Cycle : -Mode PowerCycle -CycleAction <Before|After|Compare|Reset> [-CycleType <Reboot|Sleep|Hibernate|Idle|Wake>] [-SampleSec <1-60>] [-AutoTrigger]`n" -ForegroundColor Yellow
 }
 
 # ==============================================================================
@@ -537,6 +714,7 @@ $script:Actions = [ordered]@{
     "5" = @{ Mode="StopGpuApps"; Color="Green";    Label="Stop GPU Apps   (Kill apps holding the dGPU)"                    ; Fn={ Invoke-StopGpuApps } }
     "6" = @{ Mode="AudioKill";   Color="Yellow";   Label="Audio Killer    (Restart Audiosrv to clear locks)"               ; Fn={ Invoke-AudioKill } }
     "7" = @{ Mode="TimerCheck";  Color="Yellow";   Label="Timer Check     (Check Windows 15.6ms vs 1ms)"                   ; Fn={ Invoke-TimerCheck } }
+    "P" = @{ Mode="PowerCycle";  Color="Magenta";  Label="Power Cycle     (Before/After Reboot, Sleep & Hibernate drain)"  ; Fn={ Invoke-PowerCycle }; NoPause=$true }
     "U" = @{ Mode="AutoUnplug";  Color="Cyan";     Label="Auto-Unplug     (Install/Remove Event 105 Task)"                 ; Fn={ Invoke-AutoUnplug } }
     "S" = @{ Mode="Settings";    Color="Cyan";     Label="Settings        (Persistent JSON config)"                        ; Fn={ Invoke-Settings }; NoPause=$true }
     "H" = @{ Mode="Help";        Color="DarkGray"; Label="Help            (CLI modes & flags)"                             ; Fn={ Show-Help } }
