@@ -149,11 +149,30 @@ function Invoke-Stats {
     Write-Host "Loading initial hardware telemetry (GPU, Battery Health, Sleep Policy, SRUM)..." -ForegroundColor Cyan
 
     $loadHeavy = {
-        $st = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData | Select-Object -First 1
-        $fl = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1
-        $fulWh = if ($fl -and $fl.FullChargedCapacity -gt 0) { $fl.FullChargedCapacity / 1000.0 } else { 0.0 }
-        $hasDesign = ($st -and $st.DesignedCapacity -gt 0)
-        $desWh = if ($hasDesign) { $st.DesignedCapacity / 1000.0 } else { $fulWh }
+        $st = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData | Where-Object { $_.DesignedCapacity -gt 0 } | Select-Object -First 1
+        $fl = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity | Where-Object { $_.FullChargedCapacity -gt 0 } | Select-Object -First 1
+        $fulWh = if ($fl) { $fl.FullChargedCapacity / 1000.0 } else { 0.0 }
+
+        $desMwh = if ($st) { [double]$st.DesignedCapacity } else { 0.0 }
+        if ($desMwh -le 0) {
+            $wb = Get-CimInstance -Namespace root\cimv2 -ClassName Win32_Battery | Where-Object { $_.DesignCapacity -gt 0 } | Select-Object -First 1
+            if ($wb) { $desMwh = [double]$wb.DesignCapacity }
+        }
+        if ($desMwh -le 0) {
+            $bXml = "$env:TEMP\laptop_bat_design.xml"
+            $null = & powercfg /batteryreport /xml /output $bXml 2>$null
+            if (Test-Path $bXml) {
+                try {
+                    [xml]$x = Get-Content $bXml -Raw
+                    $xmlDes = [double]($x.BatteryReport.Batteries.Battery | Select-Object -First 1).DesignCapacity
+                    if ($xmlDes -gt 0) { $desMwh = $xmlDes }
+                } catch {}
+                Remove-Item $bXml -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        $hasDesign = ($desMwh -gt 0)
+        $desWh = if ($hasDesign) { $desMwh / 1000.0 } else { $fulWh }
         $hlth  = if ($desWh -gt 0) { [math]::Round(($fulWh / $desWh) * 100.0, 1) } else { 100.0 }
 
         $aspmRaw   = (& powercfg /query scheme_current SUB_PCIEXPRESS ASPM | Select-String "Current DC").ToString()
@@ -564,14 +583,17 @@ function Invoke-PowerCycle {
         Write-Host "  [4] Reset Pending & Log"
         Write-Host "  [B] Back to Main Menu`n" -ForegroundColor DarkGray
 
-        switch ((Read-Host "Select").Trim().ToUpper()) {
+        $ch = [Console]::ReadKey($true).KeyChar.ToString().ToUpper()
+        switch ($ch) {
             "1" {
                 Write-Host "Type: [R] Reboot (default) | [S] Sleep | [H] Hibernate | [I] Idle | [W] Wake" -ForegroundColor DarkGray
-                $sel = switch ((Read-Host "Type").Trim().ToUpper()) { "S"{"Sleep"} "H"{"Hibernate"} "I"{"Idle"} "W"{"Wake"} default{"Reboot"} }
+                $tKey = [Console]::ReadKey($true).KeyChar.ToString().ToUpper()
+                $sel = switch ($tKey) { "S"{"Sleep"} "H"{"Hibernate"} "I"{"Idle"} "W"{"Wake"} default{"Reboot"} }
                 $trig = $false
                 if ($sel -in @("Reboot", "Sleep", "Hibernate")) {
-                    $ans = (Read-Host "Auto-trigger $sel after sampling? [Y/n]").Trim().ToUpper()
-                    $trig = ($ans -eq "" -or $ans -eq "Y")
+                    Write-Host "Auto-trigger $sel after sampling? [Y/n]" -ForegroundColor Cyan
+                    $aKey = [Console]::ReadKey($true).KeyChar.ToString().ToUpper()
+                    $trig = ($aKey -ne "N")
                 }
                 Invoke-PowerCycleBefore -Type $sel -Samples $SampleSec -TriggerNow:$trig
             }
