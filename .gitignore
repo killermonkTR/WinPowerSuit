@@ -1,0 +1,9 @@
+﻿# Local config, telemetry caches, logs & backups
+power_suite_config.json
+power_cycle_pending.json
+power_cycle_log.json
+ec_watch_markers.csv
+battery_health_log.csv
+stock_balanced.pow
+g14_snapshot_*.txt
+*.ps1.bak*
