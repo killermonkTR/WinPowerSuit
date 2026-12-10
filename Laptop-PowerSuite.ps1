@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Universal Power Efficiency, dGPU D3cold Watchdog, Fast-Load Live Stats,
     DC Glitch Diagnostics & Power Cycle Suite for Windows Laptops.
@@ -232,8 +232,8 @@ function Apply-DcPolicy([string]$ProfileName) {
         $desc = "Boost OFF, ASPM Max, Wi-Fi Max Save, USB Suspend ON, AMD Saver, CorePark 5%"
     } else {
         # SmoothDC: prevents aggressive bus/core sleep transitions that cause ~16.5ms DPC stalls & audio pops
-        $aspmVal = 1; $wifiVal = 0; $usbVal = 0; $esVal = 20; $amdVal = 1; $parkVal = 50
-        $desc = "Boost OFF, MaxCPU 100%, ASPM Mod, Wi-Fi MaxPerf, USB Suspend OFF, AMD BetterBat, CorePark 50%"
+        $aspmVal = 2; $wifiVal = 0; $usbVal = 1; $esVal = 20; $amdVal = 1; $parkVal = 50
+        $desc = "Boost OFF, MaxCPU 100%, ASPM Max, USB Suspend ON, Wi-Fi MaxPerf, AMD BetterBat, CorePark 50%"
     }
 
     $dcTweaks = @(
@@ -695,7 +695,7 @@ function Invoke-Stats {
                 Draw-Bar "Board/SoC/IO"           $board   $sum "mW" "DarkCyan"
                 Draw-Bar "Active Apps"            $apps    $sum "mW" $(if($apps -gt 3500){"Yellow"}else{"Green"})
                 Draw-Bar "VRM Loss (~10%)"        $vrm     $sum "mW" "DarkGray"
-                if ($med.Dgpu_mW -gt 0) { Draw-Bar "dGPU ($($heavy.GpuName))" $med.Dgpu_mW $sum "mW" "Red" }
+                if ($med.Dgpu_mW -gt 0) { Draw-Bar "dGPU (Awake)" $med.Dgpu_mW $sum "mW" "Red" }
                 else                    { Write-PadLine "" "Gray" }
             } else {
                 Write-PadLine "  (Unplug charger to render live milliwatt rail graph)" "DarkGray"
@@ -721,7 +721,7 @@ function Invoke-Stats {
                         Save-Config
                         if ($script:IsAdmin) {
                             $null = Apply-DcPolicy -ProfileName $script:Cfg.DcProfile
-                            $heavy.Aspm = if ($script:Cfg.DcProfile -eq "MaxBattery") { "Max (0x2)" } else { "Mod (0x1)" }
+                            $heavy.Aspm = "Max (0x2)"
                             $toastMsg = "Switched & applied DC profile: $($script:Cfg.DcProfile)"
                         } else {
                             $toastMsg = "Profile set to $($script:Cfg.DcProfile) (Run as Admin to apply live)"
@@ -889,10 +889,10 @@ function Invoke-GlitchCheck {
 
     # 2. 5-Second Memory Compression & MsMpEng Pagefault Delta
     Write-Host "--- 2. Memory Pressure & 5s MsMpEng Pagefault Delta ---" -ForegroundColor Cyan
-    $msBefore = (Get-Process -Name MsMpEng -ErrorAction SilentlyContinue | Measure-Object PageFaults -Sum).Sum
+    $msBefore = (Get-CimInstance Win32_Process -Filter "Name='MsMpEng.exe'" -ErrorAction SilentlyContinue | Measure-Object PageFaults -Sum).Sum
     $pfBefore = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue).PagesInputPerSec
     Start-Sleep -Seconds 5
-    $msAfter  = (Get-Process -Name MsMpEng -ErrorAction SilentlyContinue | Measure-Object PageFaults -Sum).Sum
+    $msAfter  = (Get-CimInstance Win32_Process -Filter "Name='MsMpEng.exe'" -ErrorAction SilentlyContinue | Measure-Object PageFaults -Sum).Sum
     $pfAfter  = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue).PagesInputPerSec
 
     $osMem   = Get-CimInstance Win32_OperatingSystem

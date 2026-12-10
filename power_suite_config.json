@@ -3,6 +3,9 @@
     "Seconds":  2,
     "CapCpuMHz":  0,
     "Top":  6,
-    "DcProfile":  "MaxBattery",
-    "CachedDesignMwh":  75998
+    "DcProfile":  "SmoothDC",
+    "AutoKillAudio":  false,
+    "CachedDesignMwh":  75998,
+    "CachedSrum":  "firefox.exe (245.8Wh), Unknown (233.7Wh), dwm.exe (16.3Wh)  |  CPU PKG: 614.2Wh",
+    "CachedSrumUtc":  "2026-12-10T22:26:25.3165177+00:00"
 }
